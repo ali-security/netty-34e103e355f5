@@ -29,8 +29,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.mockito.ArgumentCaptor;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -44,6 +46,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -427,5 +431,112 @@ public class DelegatingDecompressorFrameListenerTest {
             encoder.finishAndReleaseAll();
         }
         return compressed;
+    }
+
+    /**
+     * Regression test for CVE-2025-58057. A single {@code DATA} frame may decompress into a lot of data. Every
+     * decompressed buffer must be handed to the listener (and released) as soon as the decompressor produced it,
+     * instead of decompressing the whole frame first and keeping all of the resulting buffers in memory at the same
+     * time. Otherwise a remote peer could exhaust the memory of the JVM by sending highly compressed data.
+     */
+    @Test
+    public void testDecompressedBuffersDispatchedAsSoonAsProduced() throws Exception {
+        final int numChunks = 16;
+        final int chunkSize = 16 * 1024;
+        String[] chunks = new String[numChunks];
+        for (int i = 0; i < numChunks; i++) {
+            char[] chars = new char[chunkSize];
+            Arrays.fill(chars, (char) ('a' + i));
+            chunks[i] = new String(chars);
+        }
+        final List<Integer> liveBuffers = new ArrayList<Integer>();
+        final List<String> dispatched = new ArrayList<String>();
+        Http2FrameListener delegate = new Http2FrameAdapter() {
+            @Override
+            public int onDataRead(ChannelHandlerContext ctx, int streamId, ByteBuf data, int padding,
+                    boolean endOfStream) throws Http2Exception {
+                liveBuffers.add(liveDecompressedBuffers());
+                dispatched.add(data.toString(CharsetUtil.US_ASCII));
+                return data.readableBytes() + padding;
+            }
+        };
+        DelegatingDecompressorFrameListener listener = newListener(delegate);
+        initStream(listener);
+
+        // All chunks are sent within one DATA frame.
+        ByteBuf compressed = snappyFrames(chunks);
+        try {
+            listener.onDataRead(ctx, STREAM_ID, compressed, 0, false);
+        } finally {
+            releaseIfNeeded(compressed);
+        }
+
+        // Ensure the payload was really decompressed into one buffer per chunk.
+        assertEquals(numChunks, decompressedBuffers.size());
+        assertEquals(numChunks, dispatched.size());
+        for (int i = 0; i < numChunks; i++) {
+            assertEquals(chunks[i], dispatched.get(i));
+            // Only the buffer that is dispatched right now is allowed to be alive, all the others must either be
+            // released already or must not have been produced yet.
+            assertEquals(1, liveBuffers.get(i).intValue(),
+                    "number of decompressed buffers alive while dispatching buffer " + i);
+            assertEquals(0, decompressedBuffers.get(i).refCnt(), "decompressed buffer " + i + " was not released");
+        }
+    }
+
+    /**
+     * The padding of a {@code DATA} frame is only reported once, together with the first decompressed buffer, and
+     * must be accounted for exactly once so the listener is able to return it to the flow control window.
+     */
+    @Test
+    public void testPaddingAccountedOnceWhenDecompressedIntoMultipleBuffers() throws Exception {
+        final int framePadding = 10;
+        final List<String> dispatched = new ArrayList<String>();
+        final List<Integer> paddings = new ArrayList<Integer>();
+        Http2FrameListener delegate = new Http2FrameAdapter() {
+            @Override
+            public int onDataRead(ChannelHandlerContext ctx, int streamId, ByteBuf data, int padding,
+                    boolean endOfStream) throws Http2Exception {
+                dispatched.add(data.toString(CharsetUtil.US_ASCII));
+                paddings.add(padding);
+                return data.readableBytes() + padding;
+            }
+        };
+        DelegatingDecompressorFrameListener listener = newListener(delegate);
+        initStream(listener);
+
+        ByteBuf compressed = snappyFrames(FIRST_CHUNK, SECOND_CHUNK);
+        int compressedBytes = compressed.readableBytes();
+        try {
+            listener.onDataRead(ctx, STREAM_ID, compressed, framePadding, false);
+        } finally {
+            releaseIfNeeded(compressed);
+        }
+
+        assertEquals(2, dispatched.size());
+        assertEquals(FIRST_CHUNK, dispatched.get(0));
+        assertEquals(SECOND_CHUNK, dispatched.get(1));
+        assertEquals(framePadding, paddings.get(0).intValue());
+        assertEquals(0, paddings.get(1).intValue());
+
+        // Everything that was received on the wire, including the padding, must have been returned to flow control.
+        ArgumentCaptor<Integer> consumed = ArgumentCaptor.forClass(Integer.class);
+        verify(flowController, times(2)).consumeBytes(any(Http2Stream.class), consumed.capture());
+        int consumedBytes = 0;
+        for (Integer bytes : consumed.getAllValues()) {
+            consumedBytes += bytes;
+        }
+        assertEquals(compressedBytes + framePadding, consumedBytes);
+        assertAllDecompressedBuffersReleased();
+    }
+
+    private int liveDecompressedBuffers() {
+        int live = 0;
+        for (int i = 0; i < decompressedBuffers.size(); i++) {
+            if (decompressedBuffers.get(i).refCnt() > 0) {
+                live++;
+            }
+        }
+        return live;
     }
 }
